@@ -13,7 +13,9 @@ permissions:
   contents: read
 
 env:
-  IMAGE: europe-west3-docker.pkg.dev/prokube-internal/prokube-customer/prokube-cli
+  # Release tags publish to prokube/releases, everything else to
+  # prokube/development (RFC-006, prokube/prokube#392).
+  IMAGE: "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && 'europe-west3-docker.pkg.dev/prokube/releases' || 'europe-west3-docker.pkg.dev/prokube/development' }}/prokube-cli"
 
 jobs:
   image:
@@ -45,6 +47,25 @@ jobs:
         if: github.event_name != 'pull_request'
         run: gcloud auth configure-docker europe-west3-docker.pkg.dev --quiet
 
+      - name: Check release tag
+        id: release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            echo "Release tag must match vX.Y.Z or vX.Y.Z-rcN" >&2
+            exit 1
+          fi
+          # Release tags are immutable; a rerun keeps the published image.
+          if output=$(gcloud artifacts docker images describe "$IMAGE:$REF_NAME" 2>&1); then
+            echo "$IMAGE:$REF_NAME already exists; preserving the immutable release artifact"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$output" != *"NOT_FOUND"* && "$output" != *"Image not found"* ]]; then
+            echo "$output" >&2
+            exit 1
+          fi
+
       - uses: docker/setup-buildx-action@v4
 
       - name: Build and push
@@ -52,7 +73,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' && steps.release.outputs.exists != 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

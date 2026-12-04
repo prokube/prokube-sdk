@@ -255,10 +255,10 @@ opencode, in `opencode.json`:
 ```
 
 In a workspace, run the image
-`europe-west3-docker.pkg.dev/prokube-internal/prokube-customer/prokube-cli`
-as a ToolHive `MCPServer` with sandbox access. It then appears on the MCP
-servers page and behind Agent Gateway like any other MCP server in the
-workspace:
+`europe-west3-docker.pkg.dev/prokube/releases/prokube-cli` (release tags;
+other builds go to `prokube/development`) as a ToolHive `MCPServer` with
+sandbox access. It then appears on the MCP servers page and behind Agent
+Gateway like any other MCP server in the workspace:
 
 ```yaml
 apiVersion: toolhive.stacklok.dev/v1beta1
@@ -266,7 +266,7 @@ kind: MCPServer
 metadata:
   name: sandbox
 spec:
-  image: europe-west3-docker.pkg.dev/prokube-internal/prokube-customer/prokube-cli:<tag>
+  image: europe-west3-docker.pkg.dev/prokube/releases/prokube-cli:<tag>
   args: [sandbox, mcp, --port, "8080", --host, 0.0.0.0]
   transport: streamable-http
   mcpPort: 8080
