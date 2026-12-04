@@ -26,7 +26,10 @@ def test_ensure_identity_generates_a_private_ed25519_key_once():
 
     assert ssh.ensure_identity() is False
     assert key.read_bytes() == first
-    assert [p.name for p in key.parent.iterdir()] == ["id_ed25519", "id_ed25519.pub"]
+    assert sorted(p.name for p in key.parent.iterdir()) == [
+        "id_ed25519",
+        "id_ed25519.pub",
+    ]
 
 
 @contextmanager
