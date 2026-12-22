@@ -81,7 +81,7 @@ pk sandbox create demo \-\-inject\-bearer api.openai.com openai/API_KEY
 .RE
 .fi
 .PP
-\-\-inject, \-\-inject\-bearer and \-\-passthrough add rules to the preset's; a host they name leaves the preset's rules. See pk sandbox network.
+\-\-inject, \-\-inject\-bearer and \-\-passthrough add rules to the preset's; a host they name leaves the preset's rules. An injected header replaces one the sandbox sends, so send it with a placeholder. See pk sandbox network.
 .TP
 \fB\-p\fR, \fB\-\-preset\fR \fITEXT\fR
 Preset to start from (default: the platform's default preset).
@@ -90,7 +90,7 @@ Preset to start from (default: the platform's default preset).
 Open an SSH session afterwards.
 .TP
 \fB\-\-inject\fR \fIHOST HEADER SECRET/KEY\fR
-Set HEADER on HTTPS to HOST to key KEY of Secret SECRET in the workspace (label prokube.ai/sandbox\-credential=true). Repeatable.
+Replace HEADER on HTTPS to HOST with key KEY of Secret SECRET in the workspace (label prokube.ai/sandbox\-credential=true). The sandbox must send HEADER, with any placeholder: a request without it goes out without the credential. Repeatable.
 .TP
 \fB\-\-inject\-bearer\fR \fIHOST SECRET/KEY\fR
 Like \-\-inject, as 'Authorization: Bearer <key>'. Repeatable.
@@ -191,13 +191,13 @@ pk sandbox network demo \-\-set rules.json
 .RE
 .fi
 .PP
-Prints the rules as the JSON of Substrate EgressRules. \-\-set replaces them; \-\-inject, \-\-inject\-bearer and \-\-passthrough add rules, and a host they name leaves the other rules. Changes apply right away.
+Prints the rules as the JSON of Substrate EgressRules. \-\-set replaces them; \-\-inject, \-\-inject\-bearer and \-\-passthrough add rules, and a host they name leaves the other rules. An injected header replaces one the sandbox sends, so send it with a placeholder. Changes apply right away.
 .TP
 \fB\-\-set\fR \fIFILENAME\fR
 Replace the rules with the JSON list in FILE (\- for stdin).
 .TP
 \fB\-\-inject\fR \fIHOST HEADER SECRET/KEY\fR
-Set HEADER on HTTPS to HOST to key KEY of Secret SECRET in the workspace (label prokube.ai/sandbox\-credential=true). Repeatable.
+Replace HEADER on HTTPS to HOST with key KEY of Secret SECRET in the workspace (label prokube.ai/sandbox\-credential=true). The sandbox must send HEADER, with any placeholder: a request without it goes out without the credential. Repeatable.
 .TP
 \fB\-\-inject\-bearer\fR \fIHOST SECRET/KEY\fR
 Like \-\-inject, as 'Authorization: Bearer <key>'. Repeatable.

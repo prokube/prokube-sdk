@@ -325,8 +325,30 @@ pk sandbox network demo                     # the rules as JSON
 pk sandbox network demo --set rules.json    # replace them
 ```
 
-The sandbox sends the header with any placeholder, e.g.
-`ANTHROPIC_API_KEY=placeholder` for Claude Code.
+The gateway only replaces a header the sandbox sends; it does not add one.
+A request without the header goes out without the credential. So the
+sandbox sends it with any placeholder, e.g. `ANTHROPIC_API_KEY=placeholder`
+for Claude Code. A client that sends no credential until the server asks
+for one, like Git over HTTPS, needs the placeholder configured.
+
+For GitHub, with a token limited to the repositories the sandbox may use:
+Git over HTTPS takes Basic auth with the user `x-access-token`, the API a
+Bearer token.
+
+```bash
+kubectl -n my-workspace create secret generic github-token \
+  --from-literal=GIT_AUTH="Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+  --from-literal=TOKEN="$TOKEN"
+kubectl -n my-workspace label secret github-token prokube.ai/sandbox-credential=true
+
+pk sandbox network demo --inject github.com Authorization github-token/GIT_AUTH \
+  --inject-bearer api.github.com github-token/TOKEN
+pk sandbox exec demo -- git config --global \
+  http.https://github.com/.extraHeader "Authorization: Basic cGxhY2Vob2xkZXI="
+```
+
+The Git header is `placeholder` in base64. For the `gh` CLI, set
+`GH_TOKEN=placeholder` in the sandbox.
 
 ## How it maps to Substrate
 
