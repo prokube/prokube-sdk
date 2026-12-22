@@ -217,8 +217,10 @@ def _network_options(command: Callable[..., Any]) -> Callable[..., Any]:
             nargs=3,
             multiple=True,
             metavar="HOST HEADER SECRET/KEY",
-            help="Set HEADER on HTTPS to HOST to key KEY of Secret SECRET in the "
-            "workspace (label prokube.ai/sandbox-credential=true). Repeatable.",
+            help="Replace HEADER on HTTPS to HOST with key KEY of Secret SECRET "
+            "in the workspace (label prokube.ai/sandbox-credential=true). The "
+            "sandbox must send HEADER, with any placeholder: a request without "
+            "it goes out without the credential. Repeatable.",
         ),
         click.option(
             "--inject-bearer",
@@ -309,7 +311,9 @@ def create(
     pk sandbox create demo --inject-bearer api.openai.com openai/API_KEY
 
     --inject, --inject-bearer and --passthrough add rules to the preset's; a
-    host they name leaves the preset's rules. See pk sandbox network.
+    host they name leaves the preset's rules. An injected header replaces
+    one the sandbox sends, so send it with a placeholder. See pk sandbox
+    network.
     """
     for reference in [i[2] for i in injects] + [i[1] for i in bearer_injects]:
         _secret_key(reference)
@@ -656,7 +660,8 @@ def network(
 
     Prints the rules as the JSON of Substrate EgressRules. --set replaces
     them; --inject, --inject-bearer and --passthrough add rules, and a host
-    they name leaves the other rules. Changes apply right away.
+    they name leaves the other rules. An injected header replaces one the
+    sandbox sends, so send it with a placeholder. Changes apply right away.
     """
     for reference in [i[2] for i in injects] + [i[1] for i in bearer_injects]:
         _secret_key(reference)
