@@ -23,7 +23,7 @@ REDIRECT_URIS = (
     "http://localhost:18000/callback",
 )
 
-# Without offline_access Keycloak's refresh token dies after 30 idle minutes.
+# Without offline_access Keycloak's refresh token dies after 2 idle hours.
 SCOPES = "openid profile email offline_access"
 
 # Atespace holding the presets' templates, viewable by every workspace
