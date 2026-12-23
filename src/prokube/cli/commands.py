@@ -44,7 +44,13 @@ class _Group(click.Group):
     def invoke(self, ctx: click.Context) -> Any:
         try:
             return super().invoke(ctx)
-        except (EnvError, auth.LoginError, httpx.HTTPError, PresetError) as error:
+        except (
+            EnvError,
+            auth.LoginError,
+            auth.LogoutError,
+            httpx.HTTPError,
+            PresetError,
+        ) as error:
             raise click.ClickException(str(error)) from error
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
@@ -149,7 +155,11 @@ def login(url: str, workspace: str | None, no_browser: bool) -> None:
 @auth_commands.command()
 @click.option("--url", envvar="PROKUBE_URL", help="Platform URL (default: current).")
 def logout(url: str | None) -> None:
-    """Forget the login for the current platform."""
+    """End the login for the current platform.
+
+    Also ends other pk logins made from the same browser session. The web UI
+    stays signed in.
+    """
     url = url or auth.load_config().get("url")
     if not url:
         raise click.ClickException("Not logged in.")

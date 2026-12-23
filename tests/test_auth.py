@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import httpx
 import keyring
 import pytest
 from keyring.backends import fail
@@ -19,6 +20,7 @@ URL = "https://platform.example.com"
 ISSUER = f"{URL}/auth/realms/prokube"
 DISCOVERY = f"{ISSUER}/.well-known/openid-configuration"
 TOKEN_ENDPOINT = f"{ISSUER}/protocol/openid-connect/token"
+REVOCATION_ENDPOINT = f"{ISSUER}/protocol/openid-connect/revoke"
 
 
 @pytest.fixture
@@ -29,6 +31,7 @@ def keycloak(httpx_mock):
             "issuer": ISSUER,
             "authorization_endpoint": f"{ISSUER}/protocol/openid-connect/auth",
             "token_endpoint": TOKEN_ENDPOINT,
+            "revocation_endpoint": REVOCATION_ENDPOINT,
         },
         is_reusable=True,
     )
@@ -98,7 +101,9 @@ def test_login_runs_pkce_flow_and_stores_tokens(monkeypatch, keycloak, free_redi
     seen = fake_browser(
         monkeypatch, lambda p: {"code": "the-code", "state": p["state"]}
     )
-    save_login({"refresh_token": "revoked"}, "file")
+    # The old login may share the browser's session with the new one, so
+    # revoking it here could end the new login too.
+    save_login({"refresh_token": "older"}, "file")
 
     session = auth.login(URL + "/")
 
@@ -240,12 +245,12 @@ def test_saving_tokens_never_rewrites_a_file_another_process_is_reading():
     assert list(auth._token_file(URL).parent.iterdir()) == [auth._token_file(URL)]
 
 
-def test_a_running_session_does_not_restore_a_login_after_logout():
+def test_a_running_session_does_not_restore_a_login_after_logout(keycloak):
+    keycloak.add_response(url=REVOCATION_ENDPOINT, method="POST")
     save_login({"id_token": "old", "refresh_token": "r", "expires_at": time.time()})
     session = auth.LoginSession(URL)
     auth.logout(URL)
 
-    # pytest-httpx would fail the test on any HTTP request.
     with pytest.raises(auth.LoginRequired, match="Not logged in"):
         session.token()
     assert auth._load_tokens(URL) is None
@@ -271,17 +276,74 @@ def test_tokens_go_to_a_private_file_without_keyring(tmp_path):
     assert auth.LoginSession(URL).token() == "t"
 
 
-def test_logout_forgets_keyring_and_file(memory_keyring):
-    tokens = {"id_token": "t", "refresh_token": "r", "expires_at": time.time() + 3600}
-    save_login(tokens)
+def revocations(httpx_mock) -> list[dict[str, list[str]]]:
+    return [
+        parse_qs(request.content.decode())
+        for request in httpx_mock.get_requests(url=REVOCATION_ENDPOINT)
+    ]
+
+
+def test_logout_revokes_and_forgets_keyring_and_file(memory_keyring, keycloak):
+    keycloak.add_response(url=REVOCATION_ENDPOINT, method="POST", is_reusable=True)
+    save_login({"refresh_token": "in-keyring"})
     keyring.set_keyring(fail.Keyring())
-    save_login(tokens)
+    save_login({"refresh_token": "in-file"})
     keyring.set_keyring(memory_keyring)
 
     auth.logout(URL)
 
     assert auth._load_tokens(URL) is None
-    auth.logout(URL)  # nothing left to forget
+    assert sorted(revocations(keycloak), key=str) == [
+        {
+            "token": [token],
+            "token_type_hint": ["refresh_token"],
+            "client_id": ["prokube-cli"],
+        }
+        for token in ("in-file", "in-keyring")
+    ]
+    auth.logout(URL)  # nothing left to forget, and nothing more to revoke
+    assert len(revocations(keycloak)) == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"exception": httpx.ConnectTimeout("timed out")},
+        {"status_code": 503},
+        {"status_code": 401, "json": {"error": "invalid_client"}},
+    ],
+)
+def test_logout_forgets_the_login_and_says_when_it_could_not_revoke(keycloak, failure):
+    if "exception" in failure:
+        keycloak.add_exception(failure["exception"], url=REVOCATION_ENDPOINT)
+    else:
+        keycloak.add_response(url=REVOCATION_ENDPOINT, method="POST", **failure)
+    save_login({"refresh_token": "r"})
+
+    with pytest.raises(auth.LogoutError, match="may still be valid"):
+        auth.logout(URL)
+    assert auth._load_tokens(URL) is None
+
+
+def test_logout_forgets_the_login_when_the_platform_is_unreachable(httpx_mock):
+    httpx_mock.add_exception(httpx.ConnectError("no route"), url=DISCOVERY)
+    save_login({"refresh_token": "r"}, "file")
+
+    with pytest.raises(auth.LogoutError, match="may still be valid"):
+        auth.logout(URL)
+    assert not auth._token_file(URL).exists()
+
+
+@pytest.mark.parametrize(
+    "stored_text",
+    ['{"id_token": "dex", "refresh_token": "dex-refresh"}', "not json"],
+)
+def test_logout_only_deletes_a_login_without_a_keycloak_session(stored_text):
+    keyring.set_password(auth.KEYRING_SERVICE, URL, stored_text)
+
+    # pytest-httpx would fail the test on any HTTP request.
+    auth.logout(URL)
+    assert keyring.get_password(auth.KEYRING_SERVICE, URL) is None
 
 
 def test_platform_url_must_be_https():

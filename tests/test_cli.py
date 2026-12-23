@@ -3,6 +3,7 @@ import shutil
 import socket
 import time
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -362,10 +363,31 @@ def test_auth_status_without_login():
     assert f"Not logged in to {URL}. Run: pk auth login {URL}" in result.output
 
 
-def test_logout_forgets_the_tokens(logged_in):
+def test_logout_ends_the_login(logged_in, httpx_mock):
+    issuer = endpoints.issuer(URL)
+    httpx_mock.add_response(
+        url=f"{issuer}/.well-known/openid-configuration",
+        json={"issuer": issuer, "revocation_endpoint": f"{issuer}/revoke"},
+    )
+    httpx_mock.add_response(url=f"{issuer}/revoke", method="POST")
+
     result = pk("auth", "logout")
 
     assert result.exit_code == 0, result.output
+    assert result.output == f"Logged out of {URL}\n"
+    with pytest.raises(auth.LoginRequired):
+        auth.LoginSession(URL)
+
+
+def test_logout_without_the_platform_warns_and_fails(logged_in, httpx_mock):
+    httpx_mock.add_exception(httpx.ConnectError("no route"))
+
+    result = pk("auth", "logout")
+
+    assert result.exit_code == 1
+    assert result.output.startswith("Error: Removed the login from this machine")
+    assert "may still be valid" in result.output
+    assert "Traceback" not in result.output
     with pytest.raises(auth.LoginRequired):
         auth.LoginSession(URL)
 

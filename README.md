@@ -25,7 +25,7 @@ so it installs next to kfp and mlflow in a notebook.
 from prokube.auth import login, logout
 
 login("https://my-platform.example.com")  # opens the browser
-logout("https://my-platform.example.com")
+logout("https://my-platform.example.com")  # ends it in Keycloak too
 ```
 
 `login` runs the OAuth Authorization Code flow with PKCE against the
@@ -39,7 +39,14 @@ moves the directory). To skip the keyring, set
 `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. The SDK refreshes the
 ID token shortly before it expires and stores the new refresh token. The login
 lasts until it has been unused for the realm's offline session idle time (30
-days by default) or an administrator revokes it.
+days by default), an administrator revokes it, or you log out.
+
+`pk auth logout` (or `logout`) deletes the stored tokens and revokes the login
+in Keycloak. Other `pk` and SDK logins made from the same browser session end
+with it; the web UI stays signed in. An ID token already issued stays valid
+until it expires (5 minutes by default). If the platform
+cannot be reached, the tokens are deleted anyway and you are told that the login
+may still be valid (`LogoutError`; `pk` exits with 1).
 
 The platform must use Keycloak without Dex; older platforms need an older SDK.
 A login saved before the platform was upgraded no longer works: run
