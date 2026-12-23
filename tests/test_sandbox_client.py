@@ -404,7 +404,13 @@ async def test_default_credentials_are_the_stored_login():
         AsyncSandboxClient(URL, "team-a")
 
     auth._save_tokens(
-        URL, {"id_token": "t", "refresh_token": "r", "expires_at": time.time() + 3600}
+        URL,
+        {
+            "issuer": endpoints.issuer(URL),
+            "id_token": "t",
+            "refresh_token": "r",
+            "expires_at": time.time() + 3600,
+        },
     )
     async with AsyncSandboxClient(URL, "team-a") as client:
         assert client.workspace == "team-a"

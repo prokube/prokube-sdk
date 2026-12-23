@@ -16,18 +16,18 @@ from prokube import auth, endpoints
 from tests.conftest import make_jwt
 
 URL = "https://platform.example.com"
-ISSUER = f"{URL}/dex"
+ISSUER = f"{URL}/auth/realms/prokube"
 DISCOVERY = f"{ISSUER}/.well-known/openid-configuration"
-TOKEN_ENDPOINT = f"{ISSUER}/token"
+TOKEN_ENDPOINT = f"{ISSUER}/protocol/openid-connect/token"
 
 
 @pytest.fixture
-def dex(httpx_mock):
+def keycloak(httpx_mock):
     httpx_mock.add_response(
         url=DISCOVERY,
         json={
             "issuer": ISSUER,
-            "authorization_endpoint": f"{ISSUER}/auth",
+            "authorization_endpoint": f"{ISSUER}/protocol/openid-connect/auth",
             "token_endpoint": TOKEN_ENDPOINT,
         },
         is_reusable=True,
@@ -46,7 +46,7 @@ def free_redirect(monkeypatch):
 
 
 def fake_browser(monkeypatch, answer):
-    """Replace the browser with a thread that follows the Dex redirect.
+    """Replace the browser with a thread that follows the Keycloak redirect.
 
     answer(auth_params) returns the query parameters sent to the callback.
     """
@@ -73,6 +73,10 @@ def fake_browser(monkeypatch, answer):
     return seen
 
 
+def save_login(tokens: dict, store: auth.Store = "keyring") -> None:
+    auth._save_tokens(URL, {"issuer": ISSUER} | tokens, store)
+
+
 def stored(url: str = URL) -> dict:
     return json.loads(keyring.get_password(auth.KEYRING_SERVICE, url) or "null")
 
@@ -84,9 +88,9 @@ def test_pkce_challenge_matches_rfc_7636_example():
     )
 
 
-def test_login_runs_pkce_flow_and_stores_tokens(monkeypatch, dex, free_redirect):
+def test_login_runs_pkce_flow_and_stores_tokens(monkeypatch, keycloak, free_redirect):
     id_token = make_jwt(time.time() + 3600)
-    dex.add_response(
+    keycloak.add_response(
         url=TOKEN_ENDPOINT,
         method="POST",
         json={"id_token": id_token, "refresh_token": "refresh-1"},
@@ -94,7 +98,7 @@ def test_login_runs_pkce_flow_and_stores_tokens(monkeypatch, dex, free_redirect)
     seen = fake_browser(
         monkeypatch, lambda p: {"code": "the-code", "state": p["state"]}
     )
-    auth._save_tokens(URL, {"refresh_token": "revoked"}, "file")
+    save_login({"refresh_token": "revoked"}, "file")
 
     session = auth.login(URL + "/")
 
@@ -102,17 +106,18 @@ def test_login_runs_pkce_flow_and_stores_tokens(monkeypatch, dex, free_redirect)
     assert seen["redirect_uri"] == free_redirect
     assert seen["code_challenge_method"] == "S256"
     assert "offline_access" in seen["scope"].split()
-    form = parse_qs(dex.get_request(method="POST").content.decode())
+    form = parse_qs(keycloak.get_request(method="POST").content.decode())
     assert form["grant_type"] == ["authorization_code"]
     assert form["code"] == ["the-code"]
     assert form["redirect_uri"] == [free_redirect]
     assert auth._pkce_challenge(form["code_verifier"][0]) == seen["code_challenge"]
     assert stored()["refresh_token"] == "refresh-1"
+    assert stored()["issuer"] == ISSUER
     assert not auth._token_file(URL).exists()
     assert session.token() == id_token
 
 
-def test_login_rejects_a_foreign_state(monkeypatch, dex, free_redirect):
+def test_login_rejects_a_foreign_state(monkeypatch, keycloak, free_redirect):
     fake_browser(monkeypatch, lambda p: {"code": "the-code", "state": "forged"})
 
     with pytest.raises(auth.LoginError, match="state"):
@@ -120,7 +125,7 @@ def test_login_rejects_a_foreign_state(monkeypatch, dex, free_redirect):
     assert stored() is None
 
 
-def test_login_reports_dex_errors(monkeypatch, dex, free_redirect):
+def test_login_reports_keycloak_errors(monkeypatch, keycloak, free_redirect):
     fake_browser(
         monkeypatch,
         lambda p: {
@@ -139,21 +144,55 @@ def test_session_requires_a_login():
         auth.LoginSession(URL)
 
 
+@pytest.mark.parametrize("expires_in", [3600, 0])
+def test_a_login_from_the_dex_era_asks_to_log_in_again(expires_in):
+    auth._save_tokens(
+        URL,
+        {
+            "id_token": make_jwt(time.time() + expires_in),
+            "refresh_token": "dex-refresh",
+            "expires_at": time.time() + expires_in,
+        },
+    )
+
+    # pytest-httpx would fail the test on any HTTP request.
+    with pytest.raises(auth.LoginRequired, match="Log in again"):
+        auth.LoginSession(URL)
+
+
+def test_login_reports_why_the_code_exchange_failed(
+    monkeypatch, keycloak, free_redirect
+):
+    keycloak.add_response(
+        url=TOKEN_ENDPOINT,
+        method="POST",
+        status_code=400,
+        json={
+            "error": "not_allowed",
+            "error_description": "Offline tokens not allowed for the user or client",
+        },
+    )
+    fake_browser(monkeypatch, lambda p: {"code": "the-code", "state": p["state"]})
+
+    with pytest.raises(auth.LoginError, match="Offline tokens not allowed"):
+        auth.login(URL)
+    assert stored() is None
+
+
 def test_token_is_reused_while_valid():
     tokens = {"id_token": make_jwt(time.time() + 3600), "refresh_token": "r"}
-    auth._save_tokens(URL, tokens | {"expires_at": time.time() + 3600})
+    save_login(tokens | {"expires_at": time.time() + 3600})
 
     # pytest-httpx would fail the test on any HTTP request.
     assert auth.LoginSession(URL).token() == tokens["id_token"]
 
 
-def test_token_refreshes_and_stores_the_rotated_refresh_token(dex):
-    auth._save_tokens(
-        URL,
+def test_token_refreshes_and_stores_the_rotated_refresh_token(keycloak):
+    save_login(
         {"id_token": "old", "refresh_token": "refresh-1", "expires_at": time.time()},
     )
     new_token = make_jwt(time.time() + 3600)
-    dex.add_response(
+    keycloak.add_response(
         url=TOKEN_ENDPOINT,
         method="POST",
         json={"id_token": new_token, "refresh_token": "refresh-2"},
@@ -161,7 +200,7 @@ def test_token_refreshes_and_stores_the_rotated_refresh_token(dex):
 
     assert auth.LoginSession(URL).token() == new_token
 
-    form = parse_qs(dex.get_request(method="POST").content.decode())
+    form = parse_qs(keycloak.get_request(method="POST").content.decode())
     assert form == {
         "grant_type": ["refresh_token"],
         "refresh_token": ["refresh-1"],
@@ -170,13 +209,12 @@ def test_token_refreshes_and_stores_the_rotated_refresh_token(dex):
     assert stored()["refresh_token"] == "refresh-2"
 
 
-def test_refresh_writes_back_to_the_file_it_read(dex):
-    auth._save_tokens(
-        URL,
+def test_refresh_writes_back_to_the_file_it_read(keycloak):
+    save_login(
         {"id_token": "old", "refresh_token": "refresh-1", "expires_at": time.time()},
         "file",
     )
-    dex.add_response(
+    keycloak.add_response(
         url=TOKEN_ENDPOINT,
         method="POST",
         json={"id_token": make_jwt(time.time() + 3600), "refresh_token": "refresh-2"},
@@ -188,11 +226,9 @@ def test_refresh_writes_back_to_the_file_it_read(dex):
     assert json.loads(auth._token_file(URL).read_text())["refresh_token"] == "refresh-2"
 
 
-def test_rejected_refresh_requires_a_new_login(dex):
-    auth._save_tokens(
-        URL, {"id_token": "old", "refresh_token": "spent", "expires_at": time.time()}
-    )
-    dex.add_response(url=TOKEN_ENDPOINT, method="POST", status_code=400)
+def test_rejected_refresh_requires_a_new_login(keycloak):
+    save_login({"id_token": "old", "refresh_token": "spent", "expires_at": time.time()})
+    keycloak.add_response(url=TOKEN_ENDPOINT, method="POST", status_code=400)
 
     with pytest.raises(auth.LoginRequired, match="expired"):
         auth.LoginSession(URL).token()
@@ -202,19 +238,19 @@ def test_tokens_go_to_a_private_file_without_keyring(tmp_path):
     keyring.set_keyring(fail.Keyring())
     tokens = {"id_token": "t", "refresh_token": "r", "expires_at": time.time() + 3600}
 
-    auth._save_tokens(URL, tokens)
+    save_login(tokens)
 
     path = tmp_path / "config" / "tokens" / "platform.example.com.json"
-    assert json.loads(path.read_text()) == tokens
+    assert json.loads(path.read_text()) == {"issuer": ISSUER} | tokens
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert auth.LoginSession(URL).token() == "t"
 
 
 def test_logout_forgets_keyring_and_file(memory_keyring):
     tokens = {"id_token": "t", "refresh_token": "r", "expires_at": time.time() + 3600}
-    auth._save_tokens(URL, tokens)
+    save_login(tokens)
     keyring.set_keyring(fail.Keyring())
-    auth._save_tokens(URL, tokens)
+    save_login(tokens)
     keyring.set_keyring(memory_keyring)
 
     auth.logout(URL)
@@ -229,7 +265,7 @@ def test_platform_url_must_be_https():
 
 
 def test_endpoints_derive_from_the_platform_url():
-    assert endpoints.dex_issuer(URL + "/") == ISSUER
+    assert endpoints.issuer(URL + "/") == ISSUER
     assert endpoints.grpc_target(URL) == "platform.example.com:443"
     assert endpoints.grpc_target("https://platform.example.com:8443") == (
         "platform.example.com:8443"
@@ -278,7 +314,7 @@ def test_default_token_provider_prefers_the_login(tmp_path, monkeypatch):
     assert auth.default_token_provider(None)() == workload
 
     user = make_jwt(time.time() + 3600)
-    auth._save_tokens(URL, {"id_token": user, "expires_at": time.time() + 3600})
+    save_login({"id_token": user, "expires_at": time.time() + 3600})
     assert auth.default_token_provider(URL)() == user
 
 

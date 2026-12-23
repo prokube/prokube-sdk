@@ -12,10 +12,9 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
-# Public Dex client for native login, created by prokube/prokube-neo#97.
-# The SDK sends the Dex ID token, whose audience is this client id, so Agent
-# Gateway and ate-api must accept that audience.
-DEX_CLIENT_ID = "prokube-cli"
+# Public Keycloak client for native login. The SDK sends its ID token, so Agent
+# Gateway and ate-api must accept this client id as the audience.
+CLIENT_ID = "prokube-cli"
 
 # Must match the client's registered redirectURIs exactly. Tried in order;
 # the first free port wins.
@@ -24,7 +23,7 @@ REDIRECT_URIS = (
     "http://localhost:18000/callback",
 )
 
-# offline_access makes Dex return a refresh token.
+# Without offline_access Keycloak's refresh token dies after 30 idle minutes.
 SCOPES = "openid profile email offline_access"
 
 # Atespace holding the presets' templates, viewable by every workspace
@@ -51,9 +50,9 @@ def normalize_url(url: str) -> str:
     return url.rstrip("/")
 
 
-def dex_issuer(url: str) -> str:
-    """OIDC issuer of the platform's Dex."""
-    return f"{normalize_url(url)}/dex"
+def issuer(url: str) -> str:
+    """OIDC issuer of the platform's Keycloak realm."""
+    return f"{normalize_url(url)}/auth/realms/prokube"
 
 
 def grpc_target(url: str) -> str:

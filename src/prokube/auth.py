@@ -1,13 +1,13 @@
-"""Log in to a prokube platform and keep the Dex token fresh.
+"""Log in to a prokube platform and keep the ID token fresh.
 
 ``login(url)`` runs the OAuth Authorization Code flow with PKCE against the
-platform's Dex, using the public client ``prokube-cli`` and a localhost
+platform's Keycloak, using the public client ``prokube-cli`` and a localhost
 redirect. The tokens are stored in the OS keyring, or in a private file
 (mode 0600) when no keyring is available.
 
 ``LoginSession(url).token`` returns a valid ID token and uses the refresh
-token shortly before it expires. Dex rotates the refresh token on every use,
-so the new one is stored each time.
+token shortly before it expires. Keycloak answers with a new refresh token,
+which is stored each time.
 
 In a workspace pod, ``TokenFile`` reads the pod's own token instead (workload
 identity, prokube/prokube-neo#100). ``default_token_provider`` picks between
@@ -82,13 +82,18 @@ class LoginSession:
                 f"Not logged in to {self.url}. Run prokube.auth.login({self.url!r})."
             )
         self._tokens, self._store = loaded
+        if self._tokens.get("issuer") != endpoints.issuer(self.url):
+            raise LoginRequired(
+                f"The saved login for {self.url} is from an older platform version. "
+                f"Log in again: run prokube.auth.login({self.url!r})."
+            )
         self._lock = threading.Lock()
 
     def token(self) -> str:
         """Return a valid ID token, refreshing it if it is about to expire."""
         with self._lock:
             if _expiring(self._tokens):
-                # Another process may have refreshed (and rotated) it already.
+                # Another process may have refreshed it already.
                 loaded = _load_tokens(self.url)
                 if loaded is not None:
                     self._tokens, self._store = loaded
@@ -171,7 +176,7 @@ def credential(
 def login(url: str, *, open_browser: bool = True, timeout: float = 300) -> LoginSession:
     """Log in through the browser and store the tokens for the platform url."""
     url = endpoints.normalize_url(url)
-    dex = _discover(url)
+    provider = _discover(url)
     verifier = secrets.token_urlsafe(64)
     state = secrets.token_urlsafe(32)
     server, redirect_uri = _start_callback_server()
@@ -179,7 +184,7 @@ def login(url: str, *, open_browser: bool = True, timeout: float = 300) -> Login
         query = urlencode(
             {
                 "response_type": "code",
-                "client_id": endpoints.DEX_CLIENT_ID,
+                "client_id": endpoints.CLIENT_ID,
                 "redirect_uri": redirect_uri,
                 "scope": endpoints.SCOPES,
                 "state": state,
@@ -187,7 +192,7 @@ def login(url: str, *, open_browser: bool = True, timeout: float = 300) -> Login
                 "code_challenge_method": "S256",
             }
         )
-        auth_url = f"{dex['authorization_endpoint']}?{query}"
+        auth_url = f"{provider['authorization_endpoint']}?{query}"
         print(f"Open this URL to log in:\n{auth_url}", file=sys.stderr)
         if open_browser:
             webbrowser.open(auth_url)
@@ -199,20 +204,20 @@ def login(url: str, *, open_browser: bool = True, timeout: float = 300) -> Login
         reason = params.get("error_description") or params.get("error", "no code")
         raise LoginError(f"Login failed: {reason}")
     response = httpx.post(
-        dex["token_endpoint"],
+        provider["token_endpoint"],
         data={
             "grant_type": "authorization_code",
             "code": params["code"],
             "redirect_uri": redirect_uri,
-            "client_id": endpoints.DEX_CLIENT_ID,
+            "client_id": endpoints.CLIENT_ID,
             "code_verifier": verifier,
         },
         timeout=30,
     )
-    response.raise_for_status()
-    # Dex revokes the previous refresh token, so no old copy may stay behind.
-    logout(url)
-    _save_tokens(url, _tokens_from_response(response.json()))
+    if response.is_error:
+        raise LoginError(f"Login failed: {_error_reason(response)}")
+    logout(url)  # no older login may stay behind in the other store
+    _save_tokens(url, _tokens_from_response(url, response.json()))
     return LoginSession(url)
 
 
@@ -250,15 +255,23 @@ def logout(url: str) -> None:
 
 
 def _discover(url: str) -> dict[str, Any]:
-    issuer = endpoints.dex_issuer(url)
+    issuer = endpoints.issuer(url)
     response = httpx.get(f"{issuer}/.well-known/openid-configuration", timeout=30)
     response.raise_for_status()
     metadata = response.json()
     if metadata.get("issuer") != issuer:
         raise LoginError(
-            f"Dex reports issuer {metadata.get('issuer')!r}, expected {issuer!r}"
+            f"Keycloak reports issuer {metadata.get('issuer')!r}, expected {issuer!r}"
         )
     return metadata
+
+
+def _error_reason(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+        return body.get("error_description") or body["error"]
+    except (ValueError, KeyError, AttributeError):
+        return f"HTTP {response.status_code} from {response.url}"
 
 
 def _pkce_challenge(verifier: str) -> str:
@@ -277,20 +290,21 @@ def _refresh(url: str, tokens: dict[str, Any]) -> dict[str, Any]:
         data={
             "grant_type": "refresh_token",
             "refresh_token": tokens["refresh_token"],
-            "client_id": endpoints.DEX_CLIENT_ID,
+            "client_id": endpoints.CLIENT_ID,
         },
         timeout=30,
     )
     if response.status_code in (400, 401):
-        raise expired  # refresh token revoked, expired or already rotated away
+        raise expired  # refresh token or session revoked or expired
     response.raise_for_status()
-    return _tokens_from_response(response.json(), tokens["refresh_token"])
+    return _tokens_from_response(url, response.json(), tokens["refresh_token"])
 
 
 def _tokens_from_response(
-    body: dict[str, Any], refresh_token: str | None = None
+    url: str, body: dict[str, Any], refresh_token: str | None = None
 ) -> dict[str, Any]:
     return {
+        "issuer": endpoints.issuer(url),
         "id_token": body["id_token"],
         "refresh_token": body.get("refresh_token", refresh_token),
         "expires_at": _jwt_expiry(body["id_token"]),
@@ -312,7 +326,7 @@ def _expiring(tokens: dict[str, Any]) -> bool:
 
 
 class _CallbackServer(HTTPServer):
-    """Receives the redirect from Dex on localhost."""
+    """Receives the redirect from Keycloak on localhost."""
 
     def __init__(self, port: int, path: str) -> None:
         super().__init__(("127.0.0.1", port), _CallbackHandler)
@@ -364,8 +378,8 @@ def _wait_for_callback(server: _CallbackServer, timeout: float) -> dict[str, str
 
 # --- Token storage ---------------------------------------------------------
 # Any keyring failure (no backend, locked, value too long) falls back to the file.
-# Refreshed tokens go back to where they were read: Dex rotates the refresh token,
-# so a process without a keyring would otherwise keep reading a spent one.
+# Refreshed tokens go back to where they were read, so a process without a keyring
+# does not keep reading an outdated refresh token.
 
 Store = Literal["keyring", "file"]
 
