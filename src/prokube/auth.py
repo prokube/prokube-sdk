@@ -26,6 +26,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -76,12 +77,7 @@ class LoginSession:
 
     def __init__(self, url: str) -> None:
         self.url = endpoints.normalize_url(url)
-        loaded = _load_tokens(self.url)
-        if loaded is None:
-            raise LoginRequired(
-                f"Not logged in to {self.url}. Run prokube.auth.login({self.url!r})."
-            )
-        self._tokens, self._store = loaded
+        self._tokens, self._store = _require_tokens(self.url)
         if self._tokens.get("issuer") != endpoints.issuer(self.url):
             raise LoginRequired(
                 f"The saved login for {self.url} is from an older platform version. "
@@ -94,9 +90,7 @@ class LoginSession:
         with self._lock:
             if _expiring(self._tokens):
                 # Another process may have refreshed it already.
-                loaded = _load_tokens(self.url)
-                if loaded is not None:
-                    self._tokens, self._store = loaded
+                self._tokens, self._store = _require_tokens(self.url)
             if _expiring(self._tokens):
                 self._tokens = _refresh(self.url, self._tokens)
                 _save_tokens(self.url, self._tokens, self._store)
@@ -397,6 +391,13 @@ def _load_tokens(url: str) -> tuple[dict[str, Any], Store] | None:
     return None
 
 
+def _require_tokens(url: str) -> tuple[dict[str, Any], Store]:
+    loaded = _load_tokens(url)
+    if loaded is None:
+        raise LoginRequired(f"Not logged in to {url}. Run prokube.auth.login({url!r}).")
+    return loaded
+
+
 def _save_tokens(url: str, tokens: dict[str, Any], store: Store = "keyring") -> None:
     data = json.dumps(tokens)
     if store == "keyring":
@@ -407,10 +408,14 @@ def _save_tokens(url: str, tokens: dict[str, Any], store: Store = "keyring") -> 
             pass
     path = _token_file(url)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as file:
-        file.write(data)
-    os.chmod(path, 0o600)  # the mode above only applies to new files
+    # Replaced, not rewritten: other processes read it while this one refreshes.
+    fd, temporary = tempfile.mkstemp(dir=path.parent)  # mode 0600
+    try:
+        with os.fdopen(fd, "w") as file:
+            file.write(data)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _token_file(url: str) -> Path:

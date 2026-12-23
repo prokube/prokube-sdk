@@ -226,6 +226,31 @@ def test_refresh_writes_back_to_the_file_it_read(keycloak):
     assert json.loads(auth._token_file(URL).read_text())["refresh_token"] == "refresh-2"
 
 
+def test_saving_tokens_never_rewrites_a_file_another_process_is_reading():
+    save_login({"refresh_token": "old"}, "file")
+
+    with auth._token_file(URL).open() as reader:
+        save_login({"refresh_token": "new"}, "file")
+        assert json.load(reader)["refresh_token"] == "old"
+    assert auth._load_tokens(URL) == (
+        {"issuer": ISSUER, "refresh_token": "new"},
+        "file",
+    )
+    assert stat.S_IMODE(os.stat(auth._token_file(URL)).st_mode) == 0o600
+    assert list(auth._token_file(URL).parent.iterdir()) == [auth._token_file(URL)]
+
+
+def test_a_running_session_does_not_restore_a_login_after_logout():
+    save_login({"id_token": "old", "refresh_token": "r", "expires_at": time.time()})
+    session = auth.LoginSession(URL)
+    auth.logout(URL)
+
+    # pytest-httpx would fail the test on any HTTP request.
+    with pytest.raises(auth.LoginRequired, match="Not logged in"):
+        session.token()
+    assert auth._load_tokens(URL) is None
+
+
 def test_rejected_refresh_requires_a_new_login(keycloak):
     save_login({"id_token": "old", "refresh_token": "spent", "expires_at": time.time()})
     keycloak.add_response(url=TOKEN_ENDPOINT, method="POST", status_code=400)

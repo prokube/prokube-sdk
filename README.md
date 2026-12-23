@@ -209,8 +209,10 @@ Authorization: Bearer <token>
 The token is your Keycloak ID token (in Python:
 `prokube.auth.LoginSession("https://<domain>").token()`), which expires after a
 few minutes (5 by default) and must be refreshed, or a workspace pod's
-ServiceAccount token. The server
-sees the request at `/<path>`. Only editors of the workspace get through.
+ServiceAccount token. A client that
+keeps a fixed header stops working when the token expires, and API keys are not
+accepted here: use `pk sandbox forward` instead. The server sees the request at
+`/<path>`. Only editors of the workspace get through.
 
 ### Presets
 
