@@ -206,13 +206,15 @@ https://<domain>/svc/sandbox/v1alpha/atespaces/<workspace>/envs/sbx-<name>/ports
 Authorization: Bearer <token>
 ```
 
-The token is your Keycloak ID token (in Python:
-`prokube.auth.LoginSession("https://<domain>").token()`), which expires after a
-few minutes (5 by default) and must be refreshed, or a workspace pod's
-ServiceAccount token. A client that
-keeps a fixed header stops working when the token expires, and API keys are not
-accepted here: use `pk sandbox forward` instead. The server sees the request at
-`/<path>`. Only editors of the workspace get through.
+For a client with a fixed header, use a workspace [API key](#api-keys) as the
+token (`pk_live_...`). A key can do everything a workspace editor can in the
+workspace's sandboxes, so keep it secret.
+
+A client that can refresh the header may send your Keycloak ID token instead (in
+Python: `prokube.auth.LoginSession("https://<domain>").token()`), which expires
+after a few minutes (5 by default), or a workspace pod's ServiceAccount token.
+The server sees the request at `/<path>`. Only editors of the workspace and its
+API keys get through.
 
 ### Presets
 
