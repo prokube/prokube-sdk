@@ -101,7 +101,7 @@ def test_login_runs_pkce_flow_and_stores_tokens(monkeypatch, dex, free_redirect)
     assert seen["client_id"] == "prokube-cli"
     assert seen["redirect_uri"] == free_redirect
     assert seen["code_challenge_method"] == "S256"
-    assert "offline_access" in seen["scope"].split()
+    assert {"groups", "offline_access"} <= set(seen["scope"].split())
     form = parse_qs(dex.get_request(method="POST").content.decode())
     assert form["grant_type"] == ["authorization_code"]
     assert form["code"] == ["the-code"]
