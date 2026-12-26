@@ -27,6 +27,11 @@ REDIRECT_URIS = (
 # offline_access makes Dex return a refresh token.
 SCOPES = "openid profile email offline_access"
 
+# Public Keycloak client for Agent Gateway's sign-in routes, such as Temporal
+# (prokube/prokube#621). Its access tokens carry the workspace roles.
+GATEWAY_CLIENT_ID = "prokube-agentgateway"
+GATEWAY_SCOPES = "openid email offline_access"
+
 # Atespace holding the presets' templates, viewable by every workspace
 # (prokube/prokube-neo#98, #132).
 TEMPLATE_ATESPACE = "sandbox-templates"
@@ -54,6 +59,11 @@ def normalize_url(url: str) -> str:
 def dex_issuer(url: str) -> str:
     """OIDC issuer of the platform's Dex."""
     return f"{normalize_url(url)}/dex"
+
+
+def keycloak_issuer(url: str) -> str:
+    """OIDC issuer of the platform's Keycloak realm."""
+    return f"{normalize_url(url)}/auth/realms/prokube"
 
 
 def grpc_target(url: str) -> str:

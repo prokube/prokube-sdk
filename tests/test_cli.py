@@ -219,7 +219,9 @@ def logged_in():
     auth.save_config(URL, "team-a")
     token = make_jwt(time.time() + 3600)
     auth._save_tokens(
-        URL, {"id_token": token, "refresh_token": "r", "expires_at": time.time() + 3600}
+        URL,
+        auth.DEX,
+        {"id_token": token, "refresh_token": "r", "expires_at": time.time() + 3600},
     )
     return token
 
@@ -354,6 +356,28 @@ def test_auth_status_without_login():
     result = pk("auth", "status")
     assert result.exit_code == 1
     assert f"Not logged in to {URL}. Run: pk auth login {URL}" in result.output
+
+
+def test_auth_token_prints_only_the_token_for_the_gateway(logged_in):
+    token = make_jwt(time.time() + 300)
+    auth._save_tokens(
+        URL,
+        auth.GATEWAY,
+        {"access_token": token, "refresh_token": "r", "expires_at": time.time() + 300},
+    )
+
+    result = pk("auth", "token")
+
+    assert result.exit_code == 0, result.output
+    assert result.output == token + "\n"
+
+
+def test_auth_token_without_a_login_for_the_gateway(logged_in):
+    assert "pk auth login" in pk("auth", "token", "--url", URL).output
+    auth.logout(URL)
+    result = pk("auth", "token")
+    assert result.exit_code == 1
+    assert f"Run: pk auth login {URL}" in result.output
 
 
 def test_logout_forgets_the_tokens(logged_in):

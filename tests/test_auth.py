@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import stat
 import threading
@@ -19,6 +20,24 @@ URL = "https://platform.example.com"
 ISSUER = f"{URL}/dex"
 DISCOVERY = f"{ISSUER}/.well-known/openid-configuration"
 TOKEN_ENDPOINT = f"{ISSUER}/token"
+KEYCLOAK = f"{URL}/auth/realms/prokube"
+
+
+def add_keycloak(httpx_mock, **authorize):
+    """A Keycloak that answers the first request of the login with authorize."""
+    httpx_mock.add_response(
+        url=f"{KEYCLOAK}/.well-known/openid-configuration",
+        json={
+            "issuer": KEYCLOAK,
+            "authorization_endpoint": f"{KEYCLOAK}/auth",
+            "token_endpoint": f"{KEYCLOAK}/token",
+        },
+        is_reusable=True,
+        is_optional=True,
+    )
+    httpx_mock.add_response(
+        url=re.compile(rf"{KEYCLOAK}/auth\?.*"), is_optional=True, **authorize
+    )
 
 
 @pytest.fixture
@@ -36,6 +55,18 @@ def dex(httpx_mock):
 
 
 @pytest.fixture
+def old_platform(dex):
+    """Keycloak doesn't know the client for the gateway."""
+    add_keycloak(dex, status_code=400)
+    return dex
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@pytest.fixture
 def free_redirect(monkeypatch):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -46,17 +77,19 @@ def free_redirect(monkeypatch):
 
 
 def fake_browser(monkeypatch, answer):
-    """Replace the browser with a thread that follows the Dex redirect.
+    """Replace the browser with a thread that follows the redirects of the login.
 
-    answer(auth_params) returns the query parameters sent to the callback.
+    answer(auth_params) returns the query parameters sent to the callback. Returns the
+    auth_params of every client, by client ID.
     """
-    seen: dict[str, str] = {}
+    seen: dict[str, dict[str, str]] = {}
+    opener = urllib.request.build_opener(NoRedirect)
 
     def open_url(url: str) -> None:
         params = {
             key: values[0] for key, values in parse_qs(urlparse(url).query).items()
         }
-        seen.update(params)
+        seen[params["client_id"]] = params
         redirect = params["redirect_uri"]
         base = redirect.rsplit("/", 1)[0]
 
@@ -65,7 +98,10 @@ def fake_browser(monkeypatch, answer):
                 urllib.request.urlopen(f"{base}/favicon.ico", timeout=5)
             except urllib.error.HTTPError:
                 pass  # 404; the login must keep waiting for the callback
-            urllib.request.urlopen(f"{redirect}?{urlencode(answer(params))}", timeout=5)
+            try:
+                opener.open(f"{redirect}?{urlencode(answer(params))}", timeout=5)
+            except urllib.error.HTTPError as response:
+                open_url(response.headers["Location"])  # on to the next login
 
         threading.Thread(target=follow, daemon=True).start()
 
@@ -84,35 +120,66 @@ def test_pkce_challenge_matches_rfc_7636_example():
     )
 
 
-def test_login_runs_pkce_flow_and_stores_tokens(monkeypatch, dex, free_redirect):
+def test_one_login_stores_the_tokens_of_both_clients(monkeypatch, dex, free_redirect):
+    add_keycloak(dex, status_code=200)
+    id_token, access_token = make_jwt(time.time() + 3600), make_jwt(time.time() + 300)
+    dex.add_response(
+        url=TOKEN_ENDPOINT,
+        method="POST",
+        json={"id_token": id_token, "refresh_token": "refresh-1"},
+    )
+    dex.add_response(
+        url=f"{KEYCLOAK}/token",
+        method="POST",
+        json={"access_token": access_token, "refresh_token": "refresh-2"},
+    )
+    browser = fake_browser(
+        monkeypatch,
+        lambda p: {"code": f"code-of-{p['client_id']}", "state": p["state"]},
+    )
+    auth._save_tokens(URL, auth.DEX, {"refresh_token": "revoked"}, "file")
+
+    session = auth.login(URL + "/")
+
+    assert list(browser) == ["prokube-cli", "prokube-agentgateway"]
+    requests = dex.get_requests(method="POST")
+    for (client_id, seen), request in zip(browser.items(), requests, strict=True):
+        assert seen["redirect_uri"] == free_redirect
+        assert seen["code_challenge_method"] == "S256"
+        assert "offline_access" in seen["scope"].split()
+        form = parse_qs(request.content.decode())
+        assert form["client_id"] == [client_id]
+        assert form["grant_type"] == ["authorization_code"]
+        assert form["code"] == [f"code-of-{client_id}"]
+        assert form["redirect_uri"] == [free_redirect]
+        assert auth._pkce_challenge(form["code_verifier"][0]) == seen["code_challenge"]
+    assert stored()["refresh_token"] == "refresh-1"
+    assert not auth._token_file(URL, auth.DEX).exists()
+    assert session.token() == id_token
+    assert auth.LoginSession(URL, auth.GATEWAY).token() == access_token
+
+
+@pytest.mark.parametrize("missing", ["client", "email scope"])
+def test_login_skips_a_gateway_the_platform_does_not_offer(
+    monkeypatch, dex, free_redirect, missing
+):
+    back = {"location": f"{free_redirect}?error=invalid_scope"}
+    answer = {"client": {"status_code": 400}, "email scope": {"headers": back}}
+    add_keycloak(dex, **{"status_code": 302} | answer[missing])
     id_token = make_jwt(time.time() + 3600)
     dex.add_response(
         url=TOKEN_ENDPOINT,
         method="POST",
         json={"id_token": id_token, "refresh_token": "refresh-1"},
     )
-    seen = fake_browser(
-        monkeypatch, lambda p: {"code": "the-code", "state": p["state"]}
-    )
-    auth._save_tokens(URL, {"refresh_token": "revoked"}, "file")
+    fake_browser(monkeypatch, lambda p: {"code": "the-code", "state": p["state"]})
 
-    session = auth.login(URL + "/")
-
-    assert seen["client_id"] == "prokube-cli"
-    assert seen["redirect_uri"] == free_redirect
-    assert seen["code_challenge_method"] == "S256"
-    assert "offline_access" in seen["scope"].split()
-    form = parse_qs(dex.get_request(method="POST").content.decode())
-    assert form["grant_type"] == ["authorization_code"]
-    assert form["code"] == ["the-code"]
-    assert form["redirect_uri"] == [free_redirect]
-    assert auth._pkce_challenge(form["code_verifier"][0]) == seen["code_challenge"]
-    assert stored()["refresh_token"] == "refresh-1"
-    assert not auth._token_file(URL).exists()
-    assert session.token() == id_token
+    assert auth.login(URL).token() == id_token
+    with pytest.raises(auth.LoginRequired):
+        auth.LoginSession(URL, auth.GATEWAY)
 
 
-def test_login_rejects_a_foreign_state(monkeypatch, dex, free_redirect):
+def test_login_rejects_a_foreign_state(monkeypatch, old_platform, free_redirect):
     fake_browser(monkeypatch, lambda p: {"code": "the-code", "state": "forged"})
 
     with pytest.raises(auth.LoginError, match="state"):
@@ -120,7 +187,7 @@ def test_login_rejects_a_foreign_state(monkeypatch, dex, free_redirect):
     assert stored() is None
 
 
-def test_login_reports_dex_errors(monkeypatch, dex, free_redirect):
+def test_login_reports_dex_errors(monkeypatch, old_platform, free_redirect):
     fake_browser(
         monkeypatch,
         lambda p: {
@@ -141,7 +208,7 @@ def test_session_requires_a_login():
 
 def test_token_is_reused_while_valid():
     tokens = {"id_token": make_jwt(time.time() + 3600), "refresh_token": "r"}
-    auth._save_tokens(URL, tokens | {"expires_at": time.time() + 3600})
+    auth._save_tokens(URL, auth.DEX, tokens | {"expires_at": time.time() + 3600})
 
     # pytest-httpx would fail the test on any HTTP request.
     assert auth.LoginSession(URL).token() == tokens["id_token"]
@@ -150,6 +217,7 @@ def test_token_is_reused_while_valid():
 def test_token_refreshes_and_stores_the_rotated_refresh_token(dex):
     auth._save_tokens(
         URL,
+        auth.DEX,
         {"id_token": "old", "refresh_token": "refresh-1", "expires_at": time.time()},
     )
     new_token = make_jwt(time.time() + 3600)
@@ -170,9 +238,30 @@ def test_token_refreshes_and_stores_the_rotated_refresh_token(dex):
     assert stored()["refresh_token"] == "refresh-2"
 
 
+def test_the_gateway_token_is_refreshed_at_keycloak(httpx_mock):
+    add_keycloak(httpx_mock)
+    auth._save_tokens(
+        URL,
+        auth.GATEWAY,
+        {"access_token": "old", "refresh_token": "offline", "expires_at": time.time()},
+    )
+    new_token = make_jwt(time.time() + 300)
+    httpx_mock.add_response(
+        url=f"{KEYCLOAK}/token", method="POST", json={"access_token": new_token}
+    )
+
+    assert auth.LoginSession(URL, auth.GATEWAY).token() == new_token
+
+    form = parse_qs(httpx_mock.get_request(method="POST").content.decode())
+    assert form["client_id"] == ["prokube-agentgateway"]
+    assert form["refresh_token"] == ["offline"]
+    assert stored(URL + ".gateway")["refresh_token"] == "offline"
+
+
 def test_refresh_writes_back_to_the_file_it_read(dex):
     auth._save_tokens(
         URL,
+        auth.DEX,
         {"id_token": "old", "refresh_token": "refresh-1", "expires_at": time.time()},
         "file",
     )
@@ -185,12 +274,17 @@ def test_refresh_writes_back_to_the_file_it_read(dex):
     auth.LoginSession(URL).token()
 
     assert stored() is None
-    assert json.loads(auth._token_file(URL).read_text())["refresh_token"] == "refresh-2"
+    assert (
+        json.loads(auth._token_file(URL, auth.DEX).read_text())["refresh_token"]
+        == "refresh-2"
+    )
 
 
 def test_rejected_refresh_requires_a_new_login(dex):
     auth._save_tokens(
-        URL, {"id_token": "old", "refresh_token": "spent", "expires_at": time.time()}
+        URL,
+        auth.DEX,
+        {"id_token": "old", "refresh_token": "spent", "expires_at": time.time()},
     )
     dex.add_response(url=TOKEN_ENDPOINT, method="POST", status_code=400)
 
@@ -202,7 +296,7 @@ def test_tokens_go_to_a_private_file_without_keyring(tmp_path):
     keyring.set_keyring(fail.Keyring())
     tokens = {"id_token": "t", "refresh_token": "r", "expires_at": time.time() + 3600}
 
-    auth._save_tokens(URL, tokens)
+    auth._save_tokens(URL, auth.DEX, tokens)
 
     path = tmp_path / "config" / "tokens" / "platform.example.com.json"
     assert json.loads(path.read_text()) == tokens
@@ -212,14 +306,14 @@ def test_tokens_go_to_a_private_file_without_keyring(tmp_path):
 
 def test_logout_forgets_keyring_and_file(memory_keyring):
     tokens = {"id_token": "t", "refresh_token": "r", "expires_at": time.time() + 3600}
-    auth._save_tokens(URL, tokens)
+    auth._save_tokens(URL, auth.DEX, tokens)
     keyring.set_keyring(fail.Keyring())
-    auth._save_tokens(URL, tokens)
+    auth._save_tokens(URL, auth.DEX, tokens)
     keyring.set_keyring(memory_keyring)
 
     auth.logout(URL)
 
-    assert auth._load_tokens(URL) is None
+    assert auth._load_tokens(URL, auth.DEX) is None
     auth.logout(URL)  # nothing left to forget
 
 
@@ -278,7 +372,9 @@ def test_default_token_provider_prefers_the_login(tmp_path, monkeypatch):
     assert auth.default_token_provider(None)() == workload
 
     user = make_jwt(time.time() + 3600)
-    auth._save_tokens(URL, {"id_token": user, "expires_at": time.time() + 3600})
+    auth._save_tokens(
+        URL, auth.DEX, {"id_token": user, "expires_at": time.time() + 3600}
+    )
     assert auth.default_token_provider(URL)() == user
 
 
