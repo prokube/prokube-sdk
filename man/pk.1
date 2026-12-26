@@ -37,9 +37,9 @@ Platform URL (default: $PROKUBE_URL, then the one from pk auth login).
 \fB\-w\fR, \fB\-\-workspace\fR \fITEXT\fR
 Workspace (default: $PROKUBE_WORKSPACE, then the one from pk auth login).
 .SS "pk auth token [OPTIONS]"
-Print a valid token of the login, for other tools such as Temporal's.
+Print a token for Temporal, valid for a few minutes.
 .PP
-Keep it secret: whoever has it can act as you until it expires.
+Other tools can use it to call the platform's sign\-in routes as you. Keep it secret.
 .TP
 \fB\-\-url\fR \fITEXT\fR
 Platform URL (default: current).

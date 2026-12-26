@@ -1,13 +1,15 @@
-"""Log in to a prokube platform and keep the Dex token fresh.
+"""Log in to a prokube platform and keep the tokens fresh.
 
-``login(url)`` runs the OAuth Authorization Code flow with PKCE against the
-platform's Dex, using the public client ``prokube-cli`` and a localhost
-redirect. The tokens are stored in the OS keyring, or in a private file
-(mode 0600) when no keyring is available.
+``login(url)`` runs the OAuth Authorization Code flow with PKCE and a localhost
+redirect, one after the other for two public clients: ``DEX`` for sandboxes and
+``GATEWAY`` for Agent Gateway's sign-in routes, such as Temporal. The browser
+goes through both at once. The tokens are stored in the OS keyring, or in private
+files (mode 0600) when no keyring is available.
 
-``LoginSession(url).token`` returns a valid ID token and uses the refresh
-token shortly before it expires. Dex rotates the refresh token on every use,
-so the new one is stored each time.
+``LoginSession(url).token`` returns a valid token for sandboxes,
+``LoginSession(url, GATEWAY).token`` one for the gateway. Both use the refresh
+token shortly before the token expires. Dex rotates the refresh token on every
+use, so the new one is stored each time.
 
 In a workspace pod, ``TokenFile`` reads the pod's own token instead (workload
 identity, prokube/prokube-neo#100). ``default_token_provider`` picks between
@@ -30,6 +32,8 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -69,14 +73,38 @@ class LoginError(Exception):
     """The browser login did not complete."""
 
 
+@dataclass(frozen=True)
+class Client:
+    """A public OIDC client of the platform that people log in with."""
+
+    issuer: Callable[[str], str]
+    client_id: str
+    scopes: str
+    token: Literal["id_token", "access_token"]
+    suffix: str  # of the place where its tokens are stored
+
+
+DEX = Client(
+    endpoints.dex_issuer, endpoints.DEX_CLIENT_ID, endpoints.SCOPES, "id_token", ""
+)
+GATEWAY = Client(
+    endpoints.keycloak_issuer,
+    endpoints.GATEWAY_CLIENT_ID,
+    endpoints.GATEWAY_SCOPES,
+    "access_token",
+    ".gateway",
+)
+
+
 class LoginSession:
     """The stored login for one platform URL."""
 
     _store: Store
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, client: Client = DEX) -> None:
         self.url = endpoints.normalize_url(url)
-        loaded = _load_tokens(self.url)
+        self.client = client
+        loaded = _load_tokens(self.url, client)
         if loaded is None:
             raise LoginRequired(
                 f"Not logged in to {self.url}. Run prokube.auth.login({self.url!r})."
@@ -85,17 +113,17 @@ class LoginSession:
         self._lock = threading.Lock()
 
     def token(self) -> str:
-        """Return a valid ID token, refreshing it if it is about to expire."""
+        """Return a valid token, refreshing it if it is about to expire."""
         with self._lock:
             if _expiring(self._tokens):
                 # Another process may have refreshed (and rotated) it already.
-                loaded = _load_tokens(self.url)
+                loaded = _load_tokens(self.url, self.client)
                 if loaded is not None:
                     self._tokens, self._store = loaded
             if _expiring(self._tokens):
-                self._tokens = _refresh(self.url, self._tokens)
-                _save_tokens(self.url, self._tokens, self._store)
-            return self._tokens["id_token"]
+                self._tokens = _refresh(self.url, self.client, self._tokens)
+                _save_tokens(self.url, self.client, self._tokens, self._store)
+            return self._tokens[self.client.token]
 
 
 class TokenFile:
@@ -171,48 +199,22 @@ def credential(
 def login(url: str, *, open_browser: bool = True, timeout: float = 300) -> LoginSession:
     """Log in through the browser and store the tokens for the platform url."""
     url = endpoints.normalize_url(url)
-    dex = _discover(url)
-    verifier = secrets.token_urlsafe(64)
-    state = secrets.token_urlsafe(32)
     server, redirect_uri = _start_callback_server()
     with server:
-        query = urlencode(
-            {
-                "response_type": "code",
-                "client_id": endpoints.DEX_CLIENT_ID,
-                "redirect_uri": redirect_uri,
-                "scope": endpoints.SCOPES,
-                "state": state,
-                "code_challenge": _pkce_challenge(verifier),
-                "code_challenge_method": "S256",
-            }
-        )
-        auth_url = f"{dex['authorization_endpoint']}?{query}"
-        print(f"Open this URL to log in:\n{auth_url}", file=sys.stderr)
+        dex = _Flow(url, DEX, redirect_uri)
+        gateway = _Flow(url, GATEWAY, redirect_uri)
+        if gateway.offered:
+            server.next_url = gateway.auth_url
+        print(f"Open this URL to log in:\n{dex.auth_url}", file=sys.stderr)
         if open_browser:
-            webbrowser.open(auth_url)
-        params = _wait_for_callback(server, timeout)
-
-    if not secrets.compare_digest(params.get("state", ""), state):
-        raise LoginError("Login response does not match this login (state mismatch).")
-    if "code" not in params:
-        reason = params.get("error_description") or params.get("error", "no code")
-        raise LoginError(f"Login failed: {reason}")
-    response = httpx.post(
-        dex["token_endpoint"],
-        data={
-            "grant_type": "authorization_code",
-            "code": params["code"],
-            "redirect_uri": redirect_uri,
-            "client_id": endpoints.DEX_CLIENT_ID,
-            "code_verifier": verifier,
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    # Dex revokes the previous refresh token, so no old copy may stay behind.
-    logout(url)
-    _save_tokens(url, _tokens_from_response(response.json()))
+            webbrowser.open(dex.auth_url)
+        tokens = dex.finish(_wait_for_callback(server, timeout))
+        # Dex revokes the previous refresh token, so no old copy may stay behind.
+        logout(url)
+        _save_tokens(url, DEX, tokens)
+        if gateway.offered:
+            tokens = gateway.finish(_wait_for_callback(server, timeout))
+            _save_tokens(url, GATEWAY, tokens)
     return LoginSession(url)
 
 
@@ -242,21 +244,80 @@ def _config_file() -> Path:
 def logout(url: str) -> None:
     """Forget the stored tokens for the platform url."""
     url = endpoints.normalize_url(url)
-    try:
-        keyring.delete_password(KEYRING_SERVICE, url)
-    except Exception:
-        pass  # nothing stored there, or no keyring
-    _token_file(url).unlink(missing_ok=True)
+    for client in (DEX, GATEWAY):
+        try:
+            keyring.delete_password(KEYRING_SERVICE, url + client.suffix)
+        except Exception:
+            pass  # nothing stored there, or no keyring
+        _token_file(url, client).unlink(missing_ok=True)
 
 
-def _discover(url: str) -> dict[str, Any]:
-    issuer = endpoints.dex_issuer(url)
+class _Flow:
+    """One Authorization Code flow with PKCE."""
+
+    def __init__(self, url: str, client: Client, redirect_uri: str) -> None:
+        metadata = _discover(url, client)
+        self.client = client
+        self.redirect_uri = redirect_uri
+        self.token_endpoint: str = metadata["token_endpoint"]
+        self.verifier = secrets.token_urlsafe(64)
+        self.state = secrets.token_urlsafe(32)
+        query = urlencode(
+            {
+                "response_type": "code",
+                "client_id": client.client_id,
+                "redirect_uri": redirect_uri,
+                "scope": client.scopes,
+                "state": self.state,
+                "code_challenge": _pkce_challenge(self.verifier),
+                "code_challenge_method": "S256",
+            }
+        )
+        self.auth_url = f"{metadata['authorization_endpoint']}?{query}"
+
+    @cached_property
+    def offered(self) -> bool:
+        """Whether the platform has this login. Those without Temporal may not have it.
+
+        Keycloak shows an error page for an unknown client, where the browser would get
+        stuck, and sends the browser straight back for an unknown scope.
+        """
+        response = httpx.get(self.auth_url, timeout=30)
+        back = response.headers.get("location", "").startswith(self.redirect_uri)
+        return response.status_code < 400 and not back
+
+    def finish(self, params: dict[str, str]) -> dict[str, Any]:
+        """Exchange the code in the browser's answer for tokens."""
+        if not secrets.compare_digest(params.get("state", ""), self.state):
+            raise LoginError(
+                "Login response does not match this login (state mismatch)."
+            )
+        if "code" not in params:
+            reason = params.get("error_description") or params.get("error", "no code")
+            raise LoginError(f"Login failed: {reason}")
+        response = httpx.post(
+            self.token_endpoint,
+            data={
+                "grant_type": "authorization_code",
+                "code": params["code"],
+                "redirect_uri": self.redirect_uri,
+                "client_id": self.client.client_id,
+                "code_verifier": self.verifier,
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        return _tokens_from_response(self.client, response.json())
+
+
+def _discover(url: str, client: Client) -> dict[str, Any]:
+    issuer = client.issuer(url)
     response = httpx.get(f"{issuer}/.well-known/openid-configuration", timeout=30)
     response.raise_for_status()
     metadata = response.json()
     if metadata.get("issuer") != issuer:
         raise LoginError(
-            f"Dex reports issuer {metadata.get('issuer')!r}, expected {issuer!r}"
+            f"Unexpected issuer {metadata.get('issuer')!r}, expected {issuer!r}"
         )
     return metadata
 
@@ -266,34 +327,35 @@ def _pkce_challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
 
-def _refresh(url: str, tokens: dict[str, Any]) -> dict[str, Any]:
+def _refresh(url: str, client: Client, tokens: dict[str, Any]) -> dict[str, Any]:
     expired = LoginRequired(
         f"The login for {url} expired. Run prokube.auth.login({url!r})."
     )
     if not tokens.get("refresh_token"):
         raise expired
     response = httpx.post(
-        _discover(url)["token_endpoint"],
+        _discover(url, client)["token_endpoint"],
         data={
             "grant_type": "refresh_token",
             "refresh_token": tokens["refresh_token"],
-            "client_id": endpoints.DEX_CLIENT_ID,
+            "client_id": client.client_id,
         },
         timeout=30,
     )
     if response.status_code in (400, 401):
         raise expired  # refresh token revoked, expired or already rotated away
     response.raise_for_status()
-    return _tokens_from_response(response.json(), tokens["refresh_token"])
+    return _tokens_from_response(client, response.json(), tokens["refresh_token"])
 
 
 def _tokens_from_response(
-    body: dict[str, Any], refresh_token: str | None = None
+    client: Client, body: dict[str, Any], refresh_token: str | None = None
 ) -> dict[str, Any]:
+    token = body[client.token]
     return {
-        "id_token": body["id_token"],
+        client.token: token,
         "refresh_token": body.get("refresh_token", refresh_token),
-        "expires_at": _jwt_expiry(body["id_token"]),
+        "expires_at": _jwt_expiry(token),
     }
 
 
@@ -312,12 +374,13 @@ def _expiring(tokens: dict[str, Any]) -> bool:
 
 
 class _CallbackServer(HTTPServer):
-    """Receives the redirect from Dex on localhost."""
+    """Receives the redirects of the login on localhost."""
 
     def __init__(self, port: int, path: str) -> None:
         super().__init__(("127.0.0.1", port), _CallbackHandler)
         self.callback_path = path
         self.params: dict[str, str] | None = None
+        self.next_url: str | None = None  # where the browser goes after a success
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
@@ -332,6 +395,12 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         server.params = {
             key: values[0] for key, values in parse_qs(parsed.query).items()
         }
+        if server.next_url and "code" in server.params:
+            self.send_response(302)
+            self.send_header("Location", server.next_url)
+            self.end_headers()
+            server.next_url = None
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
@@ -352,6 +421,7 @@ def _start_callback_server() -> tuple[_CallbackServer, str]:
 
 
 def _wait_for_callback(server: _CallbackServer, timeout: float) -> dict[str, str]:
+    server.params = None
     deadline = time.monotonic() + timeout
     while server.params is None:
         remaining = deadline - time.monotonic()
@@ -370,28 +440,30 @@ def _wait_for_callback(server: _CallbackServer, timeout: float) -> dict[str, str
 Store = Literal["keyring", "file"]
 
 
-def _load_tokens(url: str) -> tuple[dict[str, Any], Store] | None:
+def _load_tokens(url: str, client: Client) -> tuple[dict[str, Any], Store] | None:
     try:
-        stored = keyring.get_password(KEYRING_SERVICE, url)
+        stored = keyring.get_password(KEYRING_SERVICE, url + client.suffix)
     except Exception:
         stored = None
     if stored:
         return json.loads(stored), "keyring"
-    path = _token_file(url)
+    path = _token_file(url, client)
     if path.exists():
         return json.loads(path.read_text()), "file"
     return None
 
 
-def _save_tokens(url: str, tokens: dict[str, Any], store: Store = "keyring") -> None:
+def _save_tokens(
+    url: str, client: Client, tokens: dict[str, Any], store: Store = "keyring"
+) -> None:
     data = json.dumps(tokens)
     if store == "keyring":
         try:
-            keyring.set_password(KEYRING_SERVICE, url, data)
+            keyring.set_password(KEYRING_SERVICE, url + client.suffix, data)
             return
         except Exception:
             pass
-    path = _token_file(url)
+    path = _token_file(url, client)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as file:
@@ -399,5 +471,6 @@ def _save_tokens(url: str, tokens: dict[str, Any], store: Store = "keyring") -> 
     os.chmod(path, 0o600)  # the mode above only applies to new files
 
 
-def _token_file(url: str) -> Path:
-    return config_dir() / "tokens" / f"{urlparse(url).netloc.replace(':', '_')}.json"
+def _token_file(url: str, client: Client) -> Path:
+    name = urlparse(url).netloc.replace(":", "_") + client.suffix
+    return config_dir() / "tokens" / f"{name}.json"
