@@ -356,6 +356,23 @@ def test_auth_status_without_login():
     assert f"Not logged in to {URL}. Run: pk auth login {URL}" in result.output
 
 
+def test_auth_token_prints_only_the_token(logged_in):
+    result = pk("auth", "token")
+
+    assert result.exit_code == 0, result.output
+    assert result.output == auth.LoginSession(URL).token() + "\n"
+
+
+def test_auth_token_without_login():
+    result = pk("auth", "token")
+    assert result.exit_code == 1
+    assert "pk auth login <url>" in result.output
+
+    result = pk("auth", "token", "--url", URL)
+    assert result.exit_code == 1
+    assert f"Not logged in to {URL}. Run: pk auth login {URL}" in result.output
+
+
 def test_logout_forgets_the_tokens(logged_in):
     result = pk("auth", "logout")
 

@@ -97,6 +97,7 @@ pk auth login https://my-platform.example.com --workspace my-workspace
 pk auth status
 pk auth workspace set other-workspace               # switch the default workspace
 pk auth workspace get
+pk auth token                                       # for other tools, such as Temporal's
 
 pk sandbox create demo --connect                    # ends in an SSH session
 pk sandbox list

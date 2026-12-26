@@ -36,6 +36,13 @@ Platform URL (default: $PROKUBE_URL, then the one from pk auth login).
 .TP
 \fB\-w\fR, \fB\-\-workspace\fR \fITEXT\fR
 Workspace (default: $PROKUBE_WORKSPACE, then the one from pk auth login).
+.SS "pk auth token [OPTIONS]"
+Print a valid token of the login, for other tools such as Temporal's.
+.PP
+Keep it secret: whoever has it can act as you until it expires.
+.TP
+\fB\-\-url\fR \fITEXT\fR
+Platform URL (default: current).
 .SS "pk auth workspace get [OPTIONS]"
 Print the workspace the sandbox commands use.
 .SS "pk auth workspace set [OPTIONS] NAME"

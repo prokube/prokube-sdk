@@ -205,6 +205,19 @@ def auth_status(url: str | None, workspace: str | None) -> None:
     click.echo(f"Token:     valid until {expires:%Y-%m-%d %H:%M} UTC")
 
 
+@auth_commands.command("token")
+@click.option("--url", envvar="PROKUBE_URL", help="Platform URL (default: current).")
+def auth_token(url: str | None) -> None:
+    """Print a valid token of the login, for other tools such as Temporal's.
+
+    Keep it secret: whoever has it can act as you until it expires.
+    """
+    url = url or auth.load_config().get("url")
+    if not url:
+        raise click.ClickException("Not logged in. Run: pk auth login <url>")
+    click.echo(_token(_normalize(url)))
+
+
 # --- Sandboxes -------------------------------------------------------------
 
 

@@ -24,8 +24,9 @@ REDIRECT_URIS = (
     "http://localhost:18000/callback",
 )
 
-# offline_access makes Dex return a refresh token.
-SCOPES = "openid profile email offline_access"
+# offline_access makes Dex return a refresh token. groups adds the workspace roles,
+# which Agent Gateway needs for Temporal (prokube/prokube-neo, paas/temporal).
+SCOPES = "openid profile email groups offline_access"
 
 # Atespace holding the presets' templates, viewable by every workspace
 # (prokube/prokube-neo#98, #132).
