@@ -53,6 +53,7 @@ API_KEY_ENV = "PROKUBE_API_KEY"
 
 KEYRING_SERVICE = "prokube"
 REFRESH_MARGIN_SECONDS = 60
+LOGOUT_TIMEOUT_SECONDS = 5
 
 # The workload token of a workspace pod, mounted by the PodDefault
 # access-sandboxes (prokube/prokube-neo#100). Today a projected ServiceAccount
@@ -68,6 +69,10 @@ class LoginRequired(Exception):
 
 class LoginError(Exception):
     """The browser login did not complete."""
+
+
+class LogoutError(Exception):
+    """The login was forgotten here, but may still be valid on the platform."""
 
 
 class LoginSession:
@@ -210,7 +215,8 @@ def login(url: str, *, open_browser: bool = True, timeout: float = 300) -> Login
     )
     if response.is_error:
         raise LoginError(f"Login failed: {_error_reason(response)}")
-    logout(url)  # no older login may stay behind in the other store
+    # Not revoked: in the same browser session that would end the new login too.
+    _forget(url)  # no older login may stay behind in the other store
     _save_tokens(url, _tokens_from_response(url, response.json()))
     return LoginSession(url)
 
@@ -239,8 +245,68 @@ def _config_file() -> Path:
 
 
 def logout(url: str) -> None:
-    """Forget the stored tokens for the platform url."""
+    """End the login for the platform url and forget its tokens.
+
+    Other logins made from the same browser session end with it. Raises
+    LogoutError if the platform could not be told; the tokens are gone anyway.
+    """
     url = endpoints.normalize_url(url)
+    refresh_tokens = _refresh_tokens(url)
+    _forget(url)
+    if refresh_tokens:
+        _revoke(url, refresh_tokens)
+
+
+def _refresh_tokens(url: str) -> set[str]:
+    """The stored refresh tokens of the platform's Keycloak, from both stores."""
+    stored: list[str] = []
+    try:
+        stored.append(keyring.get_password(KEYRING_SERVICE, url) or "")
+    except Exception:
+        pass  # no keyring
+    try:
+        stored.append(_token_file(url).read_text())
+    except (OSError, ValueError):
+        pass  # no file, or not text
+    found = set()
+    for text in stored:
+        try:
+            tokens = json.loads(text)
+        except ValueError:
+            continue
+        # A login without this issuer is from the Dex era: nothing to revoke.
+        if tokens.get("issuer") == endpoints.issuer(url):
+            if tokens.get("refresh_token"):
+                found.add(tokens["refresh_token"])
+    return found
+
+
+def _revoke(url: str, refresh_tokens: set[str]) -> None:
+    try:
+        endpoint = _discover(url, LOGOUT_TIMEOUT_SECONDS)["revocation_endpoint"]
+        for token in refresh_tokens:
+            httpx.post(
+                endpoint,
+                data={
+                    "token": token,
+                    "token_type_hint": "refresh_token",
+                    "client_id": endpoints.CLIENT_ID,
+                },
+                timeout=LOGOUT_TIMEOUT_SECONDS,
+            ).raise_for_status()
+    except (httpx.HTTPError, LoginError, ValueError, KeyError) as error:
+        if isinstance(error, httpx.HTTPStatusError):
+            reason = _error_reason(error.response)
+        else:
+            reason = str(error)
+        raise LogoutError(
+            f"Removed the login from this machine, but could not end it on {url} "
+            f"({reason}). It may still be valid there: ask a platform administrator "
+            "to end your sessions."
+        ) from error
+
+
+def _forget(url: str) -> None:
     try:
         keyring.delete_password(KEYRING_SERVICE, url)
     except Exception:
@@ -248,9 +314,9 @@ def logout(url: str) -> None:
     _token_file(url).unlink(missing_ok=True)
 
 
-def _discover(url: str) -> dict[str, Any]:
+def _discover(url: str, timeout: float = 30) -> dict[str, Any]:
     issuer = endpoints.issuer(url)
-    response = httpx.get(f"{issuer}/.well-known/openid-configuration", timeout=30)
+    response = httpx.get(f"{issuer}/.well-known/openid-configuration", timeout=timeout)
     response.raise_for_status()
     metadata = response.json()
     if metadata.get("issuer") != issuer:
