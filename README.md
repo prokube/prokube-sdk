@@ -29,15 +29,21 @@ logout("https://my-platform.example.com")
 ```
 
 `login` runs the OAuth Authorization Code flow with PKCE against the
-platform's Dex (`https://<domain>/dex`, public client `prokube-cli`, redirect
-to `http://localhost:8000/callback` or `:18000`). It prints the URL as well,
-for when no browser opens.
+platform's Keycloak (issuer `https://<domain>/auth/realms/prokube`, public
+client `prokube-cli`, redirect to `http://localhost:8000/callback` or
+`:18000`). It prints the URL as well, for when no browser opens.
 
 Tokens are stored in the OS keyring. Without a usable keyring they go to
 `~/.config/prokube/tokens/<domain>.json` with mode 0600 (`PROKUBE_CONFIG_DIR`
 moves the directory). To skip the keyring, set
 `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. The SDK refreshes the
-ID token shortly before it expires and stores the rotated refresh token.
+ID token shortly before it expires and stores the new refresh token. The login
+lasts until it has been unused for the realm's offline session idle time (30
+days by default) or an administrator revokes it.
+
+The platform must use Keycloak without Dex; older platforms need an older SDK.
+A login saved before the platform was upgraded no longer works: run
+`pk auth login` again.
 
 ## Quick start
 
@@ -200,10 +206,15 @@ https://<domain>/svc/sandbox/v1alpha/atespaces/<workspace>/envs/sbx-<name>/ports
 Authorization: Bearer <token>
 ```
 
-The token is your Dex ID token (in Python:
-`prokube.auth.LoginSession("https://<domain>").token()`), which expires and
-must be refreshed, or a workspace pod's ServiceAccount token. The server
-sees the request at `/<path>`. Only editors of the workspace get through.
+For a client with a fixed header, use a workspace [API key](#api-keys) as the
+token (`pk_live_...`). A key can do everything a workspace editor can in the
+workspace's sandboxes, so keep it secret.
+
+A client that can refresh the header may send your Keycloak ID token instead (in
+Python: `prokube.auth.LoginSession("https://<domain>").token()`), which expires
+after a few minutes (5 by default), or a workspace pod's ServiceAccount token.
+The server sees the request at `/<path>`. Only editors of the workspace and its
+API keys get through.
 
 ### Presets
 

@@ -6,7 +6,7 @@ import time
 import pytest
 from click.testing import CliRunner
 
-from prokube import auth
+from prokube import auth, endpoints
 from prokube.cli import banner, commands, ssh
 from prokube.sandbox import (
     NotFoundError,
@@ -219,7 +219,13 @@ def logged_in():
     auth.save_config(URL, "team-a")
     token = make_jwt(time.time() + 3600)
     auth._save_tokens(
-        URL, {"id_token": token, "refresh_token": "r", "expires_at": time.time() + 3600}
+        URL,
+        {
+            "issuer": endpoints.issuer(URL),
+            "id_token": token,
+            "refresh_token": "r",
+            "expires_at": time.time() + 3600,
+        },
     )
     return token
 
