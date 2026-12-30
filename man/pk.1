@@ -24,7 +24,9 @@ Default workspace for sandbox commands.
 \fB\-\-no\-browser\fR
 Only print the login URL.
 .SS "pk auth logout [OPTIONS]"
-Forget the login for the current platform.
+End the login for the current platform.
+.PP
+Also ends other pk logins made from the same browser session. The web UI stays signed in.
 .TP
 \fB\-\-url\fR \fITEXT\fR
 Platform URL (default: current).
